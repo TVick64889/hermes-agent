@@ -29,6 +29,7 @@ import {
   Pencil,
   Check,
   Video,
+  Pause,
 } from "lucide-react";
 import { Button } from "@nous-research/ui/ui/components/button";
 import { Badge } from "@nous-research/ui/ui/components/badge";
@@ -155,6 +156,9 @@ export default function MobileChatPage() {
   const [batchAnswers, setBatchAnswers] = useState<Record<string, string>>({});
   const [batchFreeText, setBatchFreeText] = useState<Record<string, string>>({});
   const [interrupting, setInterrupting] = useState(false);
+  // Debounces the Pause button the same way `interrupting` debounces Stop —
+  // see `pauseTurn` below for what it actually does.
+  const [pausing, setPausing] = useState(false);
   // Row id of the user message currently being edited, or null. Only
   // messages with a known durable `rowId` (backfilled via refreshRowIds)
   // can be edited — editing rewinds the conversation to that point via
@@ -648,9 +652,57 @@ export default function MobileChatPage() {
       });
   }, [sessionId, gw]);
 
+  // Mid-turn steer: injects `text` at the next tool-result boundary via the
+  // same `session.redirect` RPC the desktop composer's Queue/Steer button
+  // uses (apps/desktop/src/app/chat/session-tile-actions.ts). Response is
+  // 'redirected' (delivered right now) or 'queued' (no open window yet, held
+  // until one appears) — either way the text isn't lost.
+  const steerMessage = useCallback(
+    (text: string, opts?: { system?: boolean }) => {
+      const trimmed = text.trim();
+      if (!trimmed || !sessionId) return Promise.resolve();
+      const id = genId(opts?.system ? "system" : "user");
+      setMessages((prev) => [
+        ...prev,
+        { id, role: opts?.system ? "system" : "user", text: trimmed },
+      ]);
+      return gw
+        .request("session.redirect", { session_id: sessionId, text: trimmed })
+        .catch((e: Error) => {
+          setError(e.message);
+        });
+    },
+    [sessionId, gw],
+  );
+
+  // Fixed instruction the Pause button sends — see the mobile-chat pause
+  // design discussion: the point isn't to say anything substantive yet, it's
+  // to buy time so the user can type their real follow-up without me running
+  // on. That follow-up then goes through `sendMessage`'s mid-turn branch
+  // below, which reuses this same steer channel.
+  const PAUSE_INSTRUCTION =
+    "Pause here. The user is mid-turn and about to send a follow-up message — stop what you're doing at the next safe point and wait for it before continuing.";
+
+  const pauseTurn = useCallback(() => {
+    if (!sessionId || !sending) return;
+    setPausing(true);
+    steerMessage(PAUSE_INSTRUCTION, { system: true }).finally(() =>
+      setPausing(false),
+    );
+  }, [sessionId, sending, steerMessage]);
+
   const sendMessage = useCallback(() => {
     const text = draft.trim();
-    if (!text || !sessionId || sending) return;
+    if (!text || !sessionId) return;
+    if (sending) {
+      // Mid-turn: the old behavior silently no-op'd here (the button looked
+      // live but Send was gated on `!sending`) — that's the bug this fixes.
+      // Route through the same steer/redirect channel the Pause button uses
+      // instead of dropping the message.
+      setDraft("");
+      steerMessage(text);
+      return;
+    }
     setMessages((prev) => [
       ...prev,
       { id: genId("user"), role: "user", text },
@@ -664,7 +716,7 @@ export default function MobileChatPage() {
         setSending(false);
       },
     );
-  }, [draft, sessionId, sending, gw]);
+  }, [draft, sessionId, sending, gw, steerMessage]);
 
   const startEdit = useCallback((m: ChatMessage) => {
     if (m.role !== "user" || m.rowId === undefined) return;
@@ -788,16 +840,28 @@ export default function MobileChatPage() {
         </span>
         <div className="flex items-center gap-1">
           {sending && (
-            <Button
-              ghost
-              size="sm"
-              onClick={interruptTurn}
-              disabled={interrupting}
-              title="Stop the current turn"
-              aria-label="Stop"
-            >
-              <Square className="size-4" />
-            </Button>
+            <>
+              <Button
+                ghost
+                size="sm"
+                onClick={pauseTurn}
+                disabled={pausing}
+                title="Pause and wait for your message"
+                aria-label="Pause"
+              >
+                <Pause className="size-4" />
+              </Button>
+              <Button
+                ghost
+                size="sm"
+                onClick={interruptTurn}
+                disabled={interrupting}
+                title="Stop the current turn"
+                aria-label="Stop"
+              >
+                <Square className="size-4" />
+              </Button>
+            </>
           )}
           <Button
             ghost
@@ -1085,7 +1149,11 @@ export default function MobileChatPage() {
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
           placeholder={
-            clarifyRequest ? "Answer the question above first…" : "Message Hermes…"
+            clarifyRequest
+              ? "Answer the question above first…"
+              : sending
+                ? "Type your message — it'll be delivered at the next break…"
+                : "Message Hermes…"
           }
           rows={1}
           disabled={Boolean(clarifyRequest)}
@@ -1094,7 +1162,8 @@ export default function MobileChatPage() {
         <Button
           size="icon"
           onClick={sendMessage}
-          disabled={!draft.trim() || !sessionId || sending || Boolean(clarifyRequest)}
+          disabled={!draft.trim() || !sessionId || Boolean(clarifyRequest)}
+          title={sending ? "Send — delivered at the next break" : "Send"}
           aria-label="Send"
         >
           <Send className="size-4" />
