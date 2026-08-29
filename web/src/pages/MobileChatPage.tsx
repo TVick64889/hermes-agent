@@ -419,9 +419,21 @@ export default function MobileChatPage() {
             })),
           );
       })
-      .catch(() => {
-        // Non-fatal — no upload targets configured, or the endpoint isn't
-        // reachable yet. The upload button(s) simply won't appear.
+      .catch((e: Error) => {
+        // Previously fully silent — the upload button(s) would just never
+        // appear with zero trace anywhere (not console, not chat, not
+        // server logs), which made a real fetch failure indistinguishable
+        // from "no targets configured." Surface it loudly instead: a
+        // console error (devtools-visible) plus a one-time system chat
+        // bubble so it's visible on a phone with no devtools access.
+        // eslint-disable-next-line no-console
+        console.error("getUploadTargets failed:", e);
+        if (!cancelled) {
+          addSystemMessage(
+            `Upload buttons unavailable — failed to load targets: ${e.message}`,
+            true,
+          );
+        }
       });
     return () => {
       cancelled = true;
