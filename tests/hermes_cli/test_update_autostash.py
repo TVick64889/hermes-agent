@@ -150,6 +150,8 @@ def _make_update_side_effect(
     update_ref_fails=False,
     pre_pull_sha_unavailable=False,
     existing_rescue_refs=None,
+    ahead_count="0",
+    merge_fails=False,
 ):
     """Build a subprocess.run side_effect for cmd_update tests.
 
@@ -202,6 +204,14 @@ def _make_update_side_effect(
         if "checkout" in joined and "main" in joined:
             return SimpleNamespace(stdout="", stderr="", returncode=0)
         if "rev-list" in joined:
+            # Direction matters now: "HEAD..origin/<branch>" (behind count,
+            # used before the pull) vs "origin/<branch>..HEAD" (ahead count,
+            # the new same-branch-local-commits probe added after the
+            # 2026-08-26/2026-09-02 reset --hard incidents). Distinguish by
+            # which side HEAD sits on in the range argument.
+            range_arg = next((a for a in cmd if ".." in str(a)), "")
+            if str(range_arg).startswith("origin/") and str(range_arg).endswith("HEAD"):
+                return SimpleNamespace(stdout=f"{ahead_count}\n", stderr="", returncode=0)
             return SimpleNamespace(stdout=f"{commit_count}\n", stderr="", returncode=0)
         if "merge-base" in joined:
             if merge_base_exists:
@@ -228,6 +238,10 @@ def _make_update_side_effect(
                     returncode=128,
                 )
             return SimpleNamespace(stdout="Updating abc..def\n", stderr="", returncode=0)
+        if "merge" in joined and "--no-edit" in joined:
+            if merge_fails:
+                return SimpleNamespace(stdout="", stderr="CONFLICT\n", returncode=1)
+            return SimpleNamespace(stdout="Merge made by the 'ort' strategy.\n", stderr="", returncode=0)
         if "reset" in joined and "--hard" in joined:
             if reset_fails:
                 return SimpleNamespace(stdout="", stderr="error: unable to write\n", returncode=1)
@@ -439,6 +453,88 @@ def test_cmd_update_ordinary_divergence_skips_rescue_ref(monkeypatch, tmp_path, 
     out = capsys.readouterr().out
     assert "orphan divergence" not in out
     assert "Fast-forward not possible (history diverged), resetting to match remote" in out
+
+
+# ---------------------------------------------------------------------------
+# 2026-08-26 / 2026-09-02 incidents: local commits sitting directly on the
+# same-named branch as the update target (not a differently-named "parked"
+# branch) were silently discarded by `reset --hard origin/<branch>` because
+# the divergence handler assumed same-branch-name divergence could only mean
+# an upstream force-push. Merge instead when HEAD carries commits
+# origin/<branch> lacks; only fall through to reset when it doesn't.
+# ---------------------------------------------------------------------------
+
+def test_cmd_update_preserves_local_commits_on_main_via_merge_not_reset(
+    monkeypatch, tmp_path, capsys
+):
+    """Diverged history where HEAD has local-only commits on `main` itself
+    must be merged, never reset --hard, so those commits survive."""
+    _setup_update_mocks(monkeypatch, tmp_path)
+
+    side_effect, recorded = _make_update_side_effect(
+        ff_only_fails=True, ahead_count="3",
+    )
+    monkeypatch.setattr(hermes_main.subprocess, "run", side_effect)
+
+    # An unrelated later-stage post-update health probe exits non-zero in
+    # this test environment (pre-existing drift shared by several other
+    # tests in this file, e.g. test_cmd_update_ordinary_divergence_skips_
+    # rescue_ref) — irrelevant to the merge-vs-reset behavior under test
+    # here, which happens earlier in the same call. Tolerate either outcome.
+    try:
+        hermes_main.cmd_update(SimpleNamespace())
+    except SystemExit:
+        pass
+
+    reset_calls = [
+        c for c in recorded
+        if "reset" in " ".join(str(x) for x in c) and "--hard" in c
+    ]
+    assert reset_calls == [], "must not reset --hard when local commits exist on main"
+
+    merge_calls = [
+        c for c in recorded
+        if "merge" in " ".join(str(x) for x in c) and "--no-edit" in c
+    ]
+    assert len(merge_calls) == 1
+
+    tag_calls = [c for c in recorded if "tag" in c]
+    assert len(tag_calls) == 1, "a recovery tag must be created before merging"
+
+    out = capsys.readouterr().out
+    assert "merging instead of resetting" in out
+
+
+def test_cmd_update_local_commits_on_main_merge_conflict_stops_cleanly(
+    monkeypatch, tmp_path, capsys
+):
+    """If merging origin/<branch> into local-commits-on-main conflicts, the
+    update must abort the merge and stop without touching local history."""
+    _setup_update_mocks(monkeypatch, tmp_path)
+
+    side_effect, recorded = _make_update_side_effect(
+        ff_only_fails=True, ahead_count="2", merge_fails=True,
+    )
+    monkeypatch.setattr(hermes_main.subprocess, "run", side_effect)
+
+    with pytest.raises(SystemExit, match="1"):
+        hermes_main.cmd_update(SimpleNamespace())
+
+    abort_calls = [
+        c for c in recorded
+        if "merge" in " ".join(str(x) for x in c) and "--abort" in c
+    ]
+    assert len(abort_calls) == 1
+
+    reset_calls = [
+        c for c in recorded
+        if "reset" in " ".join(str(x) for x in c) and "--hard" in c
+    ]
+    assert reset_calls == []
+
+    out = capsys.readouterr().out
+    assert "Merge conflict between local commits and upstream" in out
+    assert "Local work is untouched" in out
 
 
 def test_cmd_update_orphan_rescue_ref_write_failure_is_non_fatal(monkeypatch, tmp_path, capsys):

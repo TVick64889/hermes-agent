@@ -9146,10 +9146,81 @@ def _cmd_update_impl(args, gateway_mode: bool):
                             "  Then re-run the update. Local work is untouched."
                         )
                         sys.exit(1)
+                elif (
+                    int(
+                        (
+                            subprocess.run(
+                                git_cmd
+                                + [
+                                    "rev-list",
+                                    f"origin/{branch}..HEAD",
+                                    "--count",
+                                ],
+                                cwd=_m().PROJECT_ROOT,
+                                capture_output=True,
+                                text=True, encoding="utf-8", errors="replace",
+                            ).stdout
+                            or "0"
+                        ).strip()
+                        or "0"
+                    )
+                    > 0
+                ):
+                    # Same branch NAME as the update target, but HEAD carries
+                    # commits origin/<branch> doesn't have — i.e. local work
+                    # was committed directly onto `branch` (common when a
+                    # user's usual workflow is "commit locally, don't always
+                    # branch off"). This is indistinguishable from a true
+                    # upstream force-push using the branch name alone, and
+                    # the old code assumed force-push unconditionally here,
+                    # silently discarding those commits via `reset --hard`
+                    # (2026-08-26 and 2026-09-02 incidents: a mobile-chat
+                    # feature, including its own backend route, was wiped
+                    # both times with no warning). Treat it exactly like the
+                    # custom-branch case above instead: merge, tag first for
+                    # a recovery anchor, stop cleanly on conflict.
+                    print(
+                        f"  ⚠ '{branch}' carries local commits origin/{branch} "
+                        "doesn't have — merging instead of resetting so they survive..."
+                    )
+                    subprocess.run(
+                        git_cmd
+                        + ["tag", f"pre-update-{_time.strftime('%Y%m%d-%H%M%S')}"],
+                        cwd=_m().PROJECT_ROOT,
+                        capture_output=True,
+                        check=False,
+                    )
+                    merge_result = subprocess.run(
+                        git_cmd + ["merge", "--no-edit", f"origin/{branch}"],
+                        cwd=_m().PROJECT_ROOT,
+                        capture_output=True,
+                        text=True, encoding="utf-8", errors="replace",
+                    )
+                    if merge_result.returncode != 0:
+                        subprocess.run(
+                            git_cmd + ["merge", "--abort"],
+                            cwd=_m().PROJECT_ROOT,
+                            capture_output=True,
+                            check=False,
+                        )
+                        print(
+                            "✗ Merge conflict between local commits and upstream — "
+                            "update stopped, nothing was changed."
+                        )
+                        print(
+                            f"  Resolve manually: cd {_m().PROJECT_ROOT} && "
+                            f"git merge origin/{branch}"
+                        )
+                        print(
+                            "  Then re-run the update. Local work is untouched."
+                        )
+                        sys.exit(1)
                 else:
-                    # Same branch as the update target — a true upstream
-                    # force-push/rebase. Local changes are already stashed;
-                    # reset to match the remote exactly (original behaviour).
+                    # Same branch as the update target, and HEAD has no
+                    # commits origin/<branch> lacks — a true upstream
+                    # force-push/rebase, nothing local to lose. Local
+                    # changes are already stashed; reset to match the
+                    # remote exactly (original behaviour).
                     #
                     # Divergence here comes in two shapes: ordinary (a common
                     # ancestor still exists — the reset below is a normal,
